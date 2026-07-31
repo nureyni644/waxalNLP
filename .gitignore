@@ -5,6 +5,15 @@ build/
 dist/
 wheels/
 *.egg-info
-data/
+*.wav
+.pytest_cache/
+.ruff_cache/
+checkpoints/
+out.wav
+
+# Data files
+/data/*
+!/data/all_texts.txt
+
 # Virtual environments
 .venv
