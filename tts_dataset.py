@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -26,6 +27,24 @@ from torch.utils.data import Dataset, DataLoader
 import polars as pl
 
 logger = logging.getLogger(__name__)
+
+
+def _discover_split_parquets(data_dir: Path, lang: str, task: str, split: str) -> list[Path]:
+    """Retourne les fichiers parquet d'un split depuis .parquet.parts (ou fallback .parquet)."""
+    parts_dir = data_dir / f"{lang}_{task}_{split}.parquet.parts"
+    parquet_file = data_dir / f"{lang}_{task}_{split}.parquet"
+
+    if parts_dir.is_dir():
+        files = sorted(p for p in parts_dir.iterdir() if p.is_file() and p.suffix == ".parquet")
+        if not files:
+            logger.warning(f"Aucun fichier .parquet valide dans {parts_dir} — ignoré")
+        return files
+
+    if parquet_file.is_file():
+        # Compatibilité rétroactive avec un split déjà fusionné.
+        return [parquet_file]
+
+    return []
 
 
 # ── Constantes audio par défaut ───────────────────────────────────────────────
@@ -146,6 +165,18 @@ def _resize_1d(arr: np.ndarray, target_len: int) -> np.ndarray:
     return np.interp(x_new, x_old, arr).astype(arr.dtype)
 
 
+def _normalize_feature(values: np.ndarray) -> np.ndarray:
+    """Normalise une série 1D par z-score avec protection contre la variance nulle."""
+    values = values.astype(np.float32)
+    if values.size == 0:
+        return values
+    mean = values.mean()
+    std = values.std()
+    if std < 1e-6:
+        return np.zeros_like(values)
+    return (values - mean) / std
+
+
 # ── Dataset ───────────────────────────────────────────────────────────────────
 
 class WaxalTTSDataset(Dataset):
@@ -180,7 +211,11 @@ class WaxalTTSDataset(Dataset):
             if not p.exists():
                 logger.warning(f"Fichier introuvable : {p} — ignoré")
                 continue
-            df = pl.read_parquet(p)
+            try:
+                df = pl.read_parquet(p)
+            except Exception as e:
+                logger.warning(f"Fichier parquet invalide : {p} — ignoré ({e})")
+                continue
             dfs.append(df)
             logger.info(f"  Chargé {len(df)} exemples depuis {p.name}")
 
@@ -240,6 +275,10 @@ class WaxalTTSDataset(Dataset):
             T_mel = mel.shape[0]
             pitch  = _extract_pitch(wav, n_frames=T_mel)    # (T_mel,)
             energy = _extract_energy(wav, n_frames=T_mel)   # (T_mel,)
+
+            # Normaliser les caractéristiques auxiliaires pour stabiliser l'entraînement.
+            pitch = _normalize_feature(pitch)
+            energy = _normalize_feature(energy)
 
         except Exception as e:
             logger.debug(f"Exemple {idx} ignoré (erreur audio) : {e}")
@@ -323,9 +362,9 @@ def build_dataloaders(
     Construit les DataLoader train et validation depuis les parquets locaux.
 
     Cherche les fichiers :
-        data/{lang}_{task}_train.parquet
-        data/{lang}_{task}_validation.parquet
-        data/{lang}_{task}_test.parquet    (ajouté au train si présent)
+        data/{lang}_{task}_train.parquet.parts
+        data/{lang}_{task}_validation.parquet.parts
+        data/{lang}_{task}_test.parquet.parts    (ajouté au train si présent)
 
     Returns:
         train_loader, val_loader (val_loader peut être None)
@@ -333,13 +372,9 @@ def build_dataloaders(
     data_dir = Path(data_dir)
 
     # ── Train : train + test ──────────────────────────────────────────────────
-    train_files = []
+    train_files: list[Path] = []
     for split in ("train", "test"):
-        p = data_dir / f"{lang}_{task}_{split}.parquet"
-        if p.exists():
-            train_files.append(p)
-        else:
-            logger.warning(f"[build_dataloaders] Fichier manquant : {p}")
+        train_files.extend(_discover_split_parquets(data_dir, lang, task, split))
 
     if not train_files:
         raise FileNotFoundError(
@@ -356,11 +391,11 @@ def build_dataloaders(
     )
 
     # ── Validation ────────────────────────────────────────────────────────────
-    val_path = data_dir / f"{lang}_{task}_validation.parquet"
+    val_files = _discover_split_parquets(data_dir, lang, task, "validation")
     val_dataset = None
-    if val_path.exists():
+    if val_files:
         val_dataset = WaxalTTSDataset(
-            parquet_paths=[val_path],
+            parquet_paths=val_files,
             tokenizer=tokenizer,
             max_text_len=cfg.max_text_len,
             max_mel_len=cfg.max_mel_len,

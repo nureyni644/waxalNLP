@@ -66,26 +66,29 @@ def export_texts_from_parquet(parquet_dir: str, output_file: str) -> None:
     """
     import polars as pl
 
-    texts = []
-    parquet_files = list(Path(parquet_dir).glob("**/*.parquet"))
+    parquet_files = sorted(Path(parquet_dir).glob("**/*.parquet"))
     if not parquet_files:
         raise FileNotFoundError(f"Aucun fichier .parquet trouvé dans : {parquet_dir}")
 
-    for f in parquet_files:
-        df = pl.read_parquet(f)
-        # Chercher la colonne texte (text ou transcription selon la tâche)
-        for col in ("text", "transcription", "sentence"):
-            if col in df.columns:
-                texts.extend(df[col].drop_nulls().to_list())
-                break
-
+    total = 0
     Path(output_file).parent.mkdir(parents=True, exist_ok=True)
     with open(output_file, "w", encoding="utf-8") as f_out:
-        for t in texts:
-            if isinstance(t, str) and t.strip():
-                f_out.write(t.strip() + "\n")
+        for f in parquet_files:
+            df = pl.read_parquet(f)
+            # Chercher la colonne texte (text ou transcription selon la tâche)
+            for col in ("text", "transcription", "sentence"):
+                if col not in df.columns:
+                    continue
 
-    print(f"{len(texts)} phrases exportées → {output_file}")
+                for value in df[col].drop_nulls().to_list():
+                    if isinstance(value, str):
+                        text = value.strip()
+                        if text:
+                            f_out.write(text + "\n")
+                            total += 1
+                break
+
+    print(f"{total} phrases exportées → {output_file}")
 
 
 def main() -> None:
