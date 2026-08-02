@@ -15,6 +15,7 @@ Usage :
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 import torch
@@ -111,8 +112,37 @@ def save_wav(wav: np.ndarray, path: str, sample_rate: int = 22_050) -> None:
         import soundfile as sf
     except ImportError:
         raise ImportError("Installer soundfile : uv add soundfile")
-    sf.write(path, wav, sample_rate)
+    path_obj = Path(path)
+    path_obj.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(path_obj, wav, sample_rate)
     print(f"Audio sauvegardé : {path}  ({len(wav)/sample_rate:.2f}s)")
+
+
+def resolve_output_paths(output: str, reference_audio: str | None = None) -> tuple[Path, Path | None]:
+    """Résout les chemins de sortie pour la prédiction et l'audio original."""
+    output_path = Path(output)
+
+    if reference_audio is None:
+        return output_path, None
+
+    if output_path.suffix:
+        prediction_path = output_path
+        reference_path = output_path.with_name(f"{output_path.stem}_original{output_path.suffix}")
+        return prediction_path, reference_path
+
+    output_path.mkdir(parents=True, exist_ok=True)
+    return output_path / "prediction.wav", output_path / "original.wav"
+
+
+def save_reference_audio(reference_audio: str, output_path: Path) -> None:
+    """Copie l'audio original vers le chemin de sortie choisi."""
+    source_path = Path(reference_audio)
+    if not source_path.exists():
+        raise FileNotFoundError(f"Audio original introuvable : {reference_audio}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source_path, output_path)
+    print(f"Audio original sauvegardé : {output_path}")
 
 
 def load_model(checkpoint_path: str, cfg: WaxalTTSConfig | None = None) -> WaxalTTS:
@@ -133,6 +163,7 @@ def main() -> None:
     parser.add_argument("--checkpoint",  default=None,            help="Checkpoint .pt")
     parser.add_argument("--tokenizer",   default=None,            help="Modèle SentencePiece .model")
     parser.add_argument("--output",      default="output.wav",    help="Fichier WAV de sortie")
+    parser.add_argument("--reference_audio", default=None, help="Audio original à sauvegarder en parallèle")
     parser.add_argument("--sample_rate", default=22_050, type=int)
     args = parser.parse_args()
 
@@ -152,7 +183,11 @@ def main() -> None:
         print(f"Tokenizer chargé : vocab={tokenizer.vocab_size}")
 
     wav = synthesize(args.text, model, tokenizer, sample_rate=args.sample_rate)
-    save_wav(wav, args.output, sample_rate=args.sample_rate)
+    prediction_path, reference_path = resolve_output_paths(args.output, args.reference_audio)
+    save_wav(wav, str(prediction_path), sample_rate=args.sample_rate)
+
+    if reference_path is not None and args.reference_audio is not None:
+        save_reference_audio(args.reference_audio, reference_path)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,8 @@ Usage:
 """
 
 import argparse
+import sys
+
 from dataset import load_examples, load_all_splits, load_local, list_languages
 
 
@@ -81,17 +83,22 @@ def main() -> None:
 
     args = parser.parse_args()
 
-    if args.command == "download":
-        cmd_download(args)
-    elif args.command == "load":
-        cmd_load(args)
-    elif args.command == "list":
-        cmd_list(args)
+    try:
+        if args.command == "download":
+            cmd_download(args)
+        elif args.command == "load":
+            cmd_load(args)
+        elif args.command == "list":
+            cmd_list(args)
+    except Exception as exc:  # pragma: no cover - simple CLI safety net
+        print(f"Erreur : {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
 
 
 if __name__ == "__main__":
-    # main()
-
+    data_train = "data/wol_tts_train.parquet"
     import polars as pl
-    df = pl.read_parquet("data/wol_tts_train.parquet")
-    print(df[0])
+    data = pl.read_parquet(data_train)
+    print(f"Loaded {len(data)} rows from {data_train}")
+    print(data.head(5))
+    # main()
