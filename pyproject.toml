@@ -17,6 +17,7 @@ dependencies = [
     "tqdm>=4.66.0",
     # Tests
     "pytest>=8.0.0",
+    "tensorboard>=2.21.0",
 ]
 
 [[tool.uv.index]]

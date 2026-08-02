@@ -27,6 +27,7 @@ from pathlib import Path
 import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
+from torch.utils.tensorboard import SummaryWriter
 
 from model.config import WaxalTTSConfig
 from model.tts_model import WaxalTTS
@@ -130,10 +131,7 @@ def tts_loss(
     energy_pred: torch.Tensor,
     energy_gt:   torch.Tensor,
 ) -> tuple[torch.Tensor, dict]:
-    """
-    Loss totale TTS = MSE mel_after + MSE mel_before + MSE duration
-                    + MSE pitch + MSE energy.
-    """
+    """Loss robuste pour stabiliser l'entraînement TTS."""
     T_mel  = mel_gt.shape[1]
     T_text = log_d_gt.shape[1]
 
@@ -142,13 +140,13 @@ def tts_loss(
     pitch_pred  = pitch_pred [:, :T_mel]
     energy_pred = energy_pred[:, :T_mel]
 
-    loss_mel_a  = F.mse_loss(mel_after,  mel_gt)
-    loss_mel_b  = F.mse_loss(mel_before, mel_gt)
-    loss_dur    = F.mse_loss(log_d_pred[:, :T_text], log_d_gt)
-    loss_pitch  = F.mse_loss(pitch_pred,  pitch_gt[:, :T_mel])
-    loss_energy = F.mse_loss(energy_pred, energy_gt[:, :T_mel])
+    loss_mel_a  = F.l1_loss(mel_after,  mel_gt)
+    loss_mel_b  = F.l1_loss(mel_before, mel_gt)
+    loss_dur    = F.l1_loss(log_d_pred[:, :T_text], log_d_gt)
+    loss_pitch  = F.l1_loss(pitch_pred,  pitch_gt[:, :T_mel])
+    loss_energy = F.l1_loss(energy_pred, energy_gt[:, :T_mel])
 
-    total = loss_mel_a + loss_mel_b + loss_dur + loss_pitch + loss_energy
+    total = 1.0 * loss_mel_a + 0.5 * loss_mel_b + 0.2 * loss_dur + 0.1 * loss_pitch + 0.1 * loss_energy
     return total, {
         "mel_after":  loss_mel_a.item(),
         "mel_before": loss_mel_b.item(),
@@ -192,6 +190,31 @@ def _run_batch(model, batch, optimizer, grad_clip, training: bool):
     return loss.item(), details
 
 
+# ── Early Stopping ────────────────────────────────────────────────────────────
+
+class EarlyStopping:
+    """Gestionnaire d'arrêt précoce basé sur la perte de validation."""
+
+    def __init__(self, patience: int = 5, min_delta: float = 1e-4) -> None:
+        self.patience = patience
+        self.min_delta = min_delta
+        self.counter = 0
+        self.best_loss: float | None = None
+        self.should_stop = False
+
+    def step(self, val_loss: float) -> bool:
+        """Met à jour le compteur d'EarlyStopping. Retourne True si une amélioration a lieu."""
+        if self.best_loss is None or val_loss < self.best_loss - self.min_delta:
+            self.best_loss = val_loss
+            self.counter = 0
+            return True
+        else:
+            self.counter += 1
+            if self.counter >= self.patience:
+                self.should_stop = True
+            return False
+
+
 def train(
     cfg: WaxalTTSConfig,
     data_dir: str = "data/",
@@ -203,19 +226,25 @@ def train(
     lr: float = 1e-3,
     grad_clip: float = 1.0,
     checkpoint_dir: str = "checkpoints/",
+    log_dir: str = "runs/",
     log_every: int = 10,
+    patience: int = 5,
     use_dummy: bool = False,
     resume: bool = False,
     resume_from: str | None = None,
 ) -> None:
-    """Boucle d'entraînement principale."""
+    """Boucle d'entraînement principale avec suivi TensorBoard et Early Stopping."""
     Path(checkpoint_dir).mkdir(parents=True, exist_ok=True)
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+
+    writer = SummaryWriter(log_dir=log_dir)
+    early_stopper = EarlyStopping(patience=patience) if patience > 0 else None
 
     print("=== WaxalTTS — Entraînement CPU ===")
     model = WaxalTTS(cfg)
     print(f"Paramètres : {model.count_parameters() / 1e6:.2f}M")
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=max(lr, 1e-4), weight_decay=1e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
     start_epoch = 1
@@ -275,6 +304,8 @@ def train(
                 dummy, batch_size=batch_size, shuffle=True, collate_fn=_dummy_collate
             )
 
+    global_step = 0
+
     # ── Boucle epochs ─────────────────────────────────────────────────────────
     for epoch in range(start_epoch, epochs + 1):
         model.train()
@@ -284,9 +315,18 @@ def train(
         for step, batch in enumerate(train_loader, 1):
             if batch is None:
                 continue
+            global_step += 1
             loss, details = _run_batch(model, batch, optimizer, grad_clip, training=True)
             total_loss += loss
             n_batches  += 1
+
+            # Enregistrement métriques par pas TensorBoard
+            writer.add_scalar("Loss/train_step", loss, global_step)
+            writer.add_scalar("Loss_details/mel_after", details["mel_after"], global_step)
+            writer.add_scalar("Loss_details/mel_before", details["mel_before"], global_step)
+            writer.add_scalar("Loss_details/duration", details["duration"], global_step)
+            writer.add_scalar("Loss_details/pitch", details["pitch"], global_step)
+            writer.add_scalar("Loss_details/energy", details["energy"], global_step)
 
             if step % log_every == 0:
                 print(
@@ -299,9 +339,14 @@ def train(
         scheduler.step()
         avg_train = total_loss / max(n_batches, 1)
         elapsed   = time.time() - t0
+
+        writer.add_scalar("Loss/train_epoch", avg_train, epoch)
+        writer.add_scalar("LearningRate", scheduler.get_last_lr()[0], epoch)
+
         print(f"── Epoch {epoch:03d} | Train: {avg_train:.4f} | {elapsed:.1f}s")
 
         # ── Validation ─────────────────────────────────────────────────────────
+        monitored_loss = avg_train
         if val_loader is not None:
             model.eval()
             val_loss, n_val = 0.0, 0
@@ -312,18 +357,40 @@ def train(
                     loss, _ = _run_batch(model, batch, optimizer, grad_clip, training=False)
                     val_loss += loss
                     n_val += 1
-            print(f"              Val:   {val_loss / max(n_val, 1):.4f}")
+            monitored_loss = val_loss / max(n_val, 1)
+            writer.add_scalar("Loss/val_epoch", monitored_loss, epoch)
+            print(f"              Val:   {monitored_loss:.4f}")
 
-        # ── Checkpoint ─────────────────────────────────────────────────────────
-        ckpt = os.path.join(checkpoint_dir, f"waxal_tts_epoch{epoch:03d}.pt")
-        torch.save({
+        # ── Checkpoints (Régulier & Best Model) ──────────────────────────────
+        ckpt_data = {
             "epoch": epoch,
             "model_state": model.state_dict(),
             "optimizer_state": optimizer.state_dict(),
             "scheduler_state": scheduler.state_dict(),
             "config": cfg.__dict__,
-        }, ckpt)
+        }
+        ckpt = os.path.join(checkpoint_dir, f"waxal_tts_epoch{epoch:03d}.pt")
+        torch.save(ckpt_data, ckpt)
         print(f"   Checkpoint → {ckpt}")
+
+        # Early Stopping check & sauvegarde du meilleur modèle
+        if early_stopper is not None:
+            is_best = early_stopper.step(monitored_loss)
+            if is_best:
+                best_ckpt = os.path.join(checkpoint_dir, "waxal_tts_best.pt")
+                torch.save(ckpt_data, best_ckpt)
+                print(f"   ★ Meilleur modèle sauvegardé → {best_ckpt}")
+
+            if early_stopper.should_stop:
+                print(
+                    f"\n[EarlyStopping] Arrêt précoce déclenché à l'époque {epoch:03d}. "
+                    f"Aucune amélioration depuis {early_stopper.patience} époques."
+                )
+                break
+
+    writer.flush()
+    writer.close()
+    print(f"Journaux TensorBoard enregistrés dans : {log_dir}")
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
@@ -338,6 +405,8 @@ def main() -> None:
     parser.add_argument("--batch_size",     default=4,  type=int)
     parser.add_argument("--lr",             default=1e-3, type=float)
     parser.add_argument("--checkpoint_dir", default="checkpoints/")
+    parser.add_argument("--log_dir",        default="runs/",      help="Répertoire des journaux TensorBoard")
+    parser.add_argument("--patience",       default=5,  type=int,  help="Patience pour Early Stopping (0 pour désactiver)")
     parser.add_argument("--dummy",          action="store_true",  help="Données synthétiques (debug)")
     parser.add_argument("--resume",         action="store_true",  help="Reprendre depuis le dernier checkpoint")
     parser.add_argument("--resume_from",    default=None,         help="Chemin exact du checkpoint à charger")
@@ -354,6 +423,8 @@ def main() -> None:
         batch_size=args.batch_size,
         lr=args.lr,
         checkpoint_dir=args.checkpoint_dir,
+        log_dir=args.log_dir,
+        patience=args.patience,
         use_dummy=args.dummy,
         resume=args.resume,
         resume_from=args.resume_from,
@@ -362,3 +433,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
